@@ -1,0 +1,470 @@
+#!/usr/bin/python3
+'''
+    General Command for eXchange
+    Copyright (C) 2026  Mark A. Williams, Jr.
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU Affero General Public License as
+    published by the Free Software Foundation, either version 3 of the
+    License, or (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU Affero General Public License for more details.
+
+    You should have received a copy of the GNU Affero General Public License
+    along with this program.  If not, see <https://www.gnu.org/licenses/>.
+'''
+import os, sys
+import datetime as dt
+from math import fma
+import warnings as wrn
+
+from configparser import ConfigParser
+from platformdirs import PlatformDirs
+from zoneinfo import ZoneInfo
+
+import numpy as np
+from numpy import ldexp, log2
+
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.data.requests import StockBarsRequest
+from alpaca.data.timeframe import TimeFrame
+
+import gi
+gi.require_version('Gtk', '4.0')
+from gi.repository import GLib, Gtk
+
+from matplotlib.backends.backend_gtk4 import NavigationToolbar2GTK4 as NavigationToolbar
+from matplotlib.backends.backend_gtk4agg import FigureCanvasGTK4Agg as FigureCanvas
+from matplotlib.collections import LineCollection
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.figure import Figure
+from matplotlib.ticker import LogLocator, NullFormatter
+
+
+class gcxApplication(Gtk.Application):
+    def __init__(self,
+                 positions=None, lookback_period=None, date_of_record=None):
+        self.pos = positions
+        self.tm0 = lookback_period
+        self.tmN = date_of_record
+
+        super().__init__()
+        GLib.set_application_name('gcx')
+        GLib.set_prgname('gcx')
+
+def now():
+    return dt.datetime.now().astimezone()
+
+def usage():
+    print('Usage: gcx [OPTION]...'
+          '\nChart portfolio.\n'
+          '\n  \033[1m-s, --symbols\033[0m    SYMBOL[:SHARES],...'
+          '\n  \033[1m-l, --lookback\033[0m     lookback period'
+          '\n  \033[1m-d, --date\033[0m         date of record'
+          '\n      \033[1m--help\033[0m'
+          '\n         display this help and exit')
+
+def eatopt(args = sys.argv[1:]):
+    pos = None
+    tm0 = None
+    tmN = None
+
+    i = 0
+    while i < len(args):
+        arg = args[i].replace('=', ' ').split(maxsplit=1)
+
+        opt = arg[0]
+        if opt[0] != '-':
+            print(f"gcx: spurious argument -- '{opt}'")
+            sys.exit(os.EX_USAGE)
+
+        args = arg[1:] + args[i+1:]
+
+        if len(opt) > 2 and opt[:2] != '--':
+            opt = opt[:2]
+            args = [f'-{arg[0][2:]}'] + args
+            i = 0
+        else:
+            i = not not len(args)
+
+        err_msg = f"gcx: missing argument to option -- '{opt}'"
+        match opt:
+            case '-s' | '--symbols':
+                if i:
+                    pos = args[0]
+                    continue
+            case '-l' | '--lookback':
+                if i:
+                    tm0 = args[0]
+                    continue
+            case '-d' | '--date':
+                if i:
+                    tmN = args[0]
+                    continue
+            case '--help':
+                usage()
+                sys.exit(os.EX_OK)
+            case _:
+                err_msg = f"gcx: invalid option -- '{opt}'"
+
+        print(err_msg + "\nTry 'gcx --help' for more information.")
+        sys.exit(os.EX_USAGE)
+
+    return pos, tm0, tmN
+
+def to_scalar(s, a=0.):
+    try:
+        return float(s)
+    except:
+        return a
+
+def to_position(s):
+    pos = {}
+    for sym in s.split(','):
+        if len(sym):
+            s = sym.split(':')
+            pos.update({s[0].strip().upper(): to_scalar(s[1]) if len(s) > 1 else 1.})
+
+    return pos
+
+def to_dt(s, ref=None):
+    tz = ZoneInfo('America/New_York')
+    if ref or (ref:= now()).astimezone(tz).weekday() > 4:
+        ref = ref.replace(hour=0, minute=0, second=0) - dt.timedelta(ref.weekday() == 6)
+
+    s = s.split('/')
+    match len(s):
+        case 0:
+            return ref
+        case 1:
+            s = s[0].split(':')
+            N = len(s)
+            hr = ref.hour
+            mn = ref.minute
+            us = ref.microsecond
+            sc = ref.second
+            try:
+                mn = float(s[0])
+                hr = int(mn)
+                sc = (mn - hr) * 6e1
+                if N == 2:
+                    sc+= float(s[1])
+                mn = int(sc)
+                hr+= mn // 60
+                us = (sc - mn) * 6e1
+                mn%= 60
+                if N == 3:
+                    us+= float(s[2])
+                sc = int(us)
+                mn+= sc // 60
+                hr+= mn // 60
+                mn%= 60
+                sc%= 60
+                us = int(fma(us - sc, 1e6, .5))
+            except:
+                None
+            return ref.replace(hour=hr, minute=mn, second=sc, microsecond=us)
+        case 2:
+            yr = ref.year
+        case _:
+            yr = int(to_scalar(s[2], ref.year) + .5)
+            if yr < 100:
+                yr = ref.year - (ref.year - yr) % 100
+
+    yr+= (mo:= int(to_scalar(s[0], ref.month) + -.5)) // 12
+    mo = (mo % 12 + 12) % 12 + 1
+
+    s = dt.timedelta(to_scalar(s[1], ref.day) + -1.)
+    ref = ref.replace(yr, mo, 1) + s
+
+    if (s:= 4 - ref.astimezone(tz).weekday()) < 0:
+        ref+= dt.timedelta(s)
+
+    return ref
+
+def dictcpy(dst, src):
+    dst.clear()
+    dst.update(src)
+
+    return dst
+
+def elemcpy(dst, i, src):
+    dst[i] = src
+
+    return dst[i]
+
+def pos_to_str(pos):
+    return ','.join([f'{sym}:{pos[sym]:.15g}' for sym in pos])
+
+def dt_to_str(t):
+    return f'{t.month}/{t.day}/{t.year % 100}'
+
+def ax_to_lbl(ax):
+    Y = ax.get_yticks()
+    match len(Y):
+        case 0:
+            return '0.00%  '
+        case 1:
+            return '100%   '
+        case _:
+            return f'{fma(Y[1] / Y[0], 1e2, -1e2):.02f}%  '
+
+def gcxPlot(fig, client, pos, tm0, tmN):
+    fig.clear()
+    isSameDay = tmN.timestamp() - tm0.timestamp() < 864e2
+    tz = ZoneInfo('America/New_York')
+
+    #print(tm0,tmN)
+    bars = StockBarsRequest(symbol_or_symbols=pos.keys(),
+                            timeframe=TimeFrame.Minute if isSameDay else TimeFrame.Day,
+                            start=tm0.astimezone(tz).replace(tzinfo=None),
+                            end  =tmN.astimezone(tz).replace(tzinfo=None))
+    bars = client.get_stock_bars(bars)
+    #print(bars.df.to_string())
+
+    W = {}
+    Y = {}
+    for key in pos:
+        if key in bars.data:
+            if isSameDay:
+                I = tm0.timestamp() # seconds
+                for bar in bars.data[key]:
+                    T = bar.timestamp.replace(tzinfo=tz).timestamp() # seconds
+                    while I <= T:
+                        W[I] = W[I] + bar.volume if I in W else bar.volume
+                        Y[I] = fma(pos[key], bar.close, Y.setdefault(I, 0.))
+                        I+= 59.
+                T = I
+                I-= 59.
+                bar = tmN.timestamp() # seconds
+                while T < bar:
+                    W[T] = W[I]
+                    Y[T] = Y[I]
+                    T+= 59.
+            else:
+                for bar in bars.data[key]:
+                    T = bar.timestamp.timestamp() # seconds
+                    W[T] = W[T] + bar.volume if T in W else bar.volume
+                    Y[I] = fma(pos[key], bar.open,  Y.setdefault(I:= T + 162e2, 0.))
+                    Y[I] = fma(pos[key], bar.close, Y.setdefault(I:= T + 396e2, 0.))
+        else:
+            pos[key] = 0.
+    del key, bar, bars
+
+    W = W.values()
+    T = min(W)
+    I = 2.25 / (max(W) - T)
+    W = [ fma(w - T, I, .75) for w in W ] if isSameDay else sum(([fma(w - T, I, .75)]*2 for w in W), start=[])
+
+    T = list(Y)
+    Y = [ np.longdouble(y) for y in Y.values() ]
+    r = Y[0] / Y[-1]
+    V = ldexp(log2(Y[0] * Y[-1]), -1)
+
+    N = len(Y)
+    I = range(0, N)
+    #for i in I: Y[i] = r # testing only
+    N = np.longdouble(N << 1)
+    V = [V] + [log2(r**(((i << 1) - I[-1]) / N) * Y[i]) for i in I] + [V]
+    V = np.fft.fft(V) # see the Langevin equation
+    N = I[-1] >> 1
+    I = len(V)
+    r = np.fft.fftfreq(I, -1j)
+    I = range(0, I)
+
+    for i in I:
+        V[i]*= r[1:][N - i]# * r[i]
+    del I
+    r = -Y[-1]
+    V = np.fft.ifft(V).real[1:-1]
+    ax = fig.add_subplot(1, 1, 1)
+
+    ax.yaxis.set_remove_overlapping_locs(False)
+    ax.yaxis.set_tick_params(which='major', labelleft=False)
+    ax.yaxis.set_tick_params(which='minor', tick1On=False,  tick2On=False,
+                             labelrotation=9e1)
+    ax.set_yscale('function', functions=(np.log2, np.exp2))
+
+    #key = lambda y, pos: f'{ldexp(fma(r / y, -25., -25.), 2):.2f}%'
+
+    ax.yaxis.set_major_formatter('${x:.02f}')
+
+    key = lambda y, pos: ax_to_lbl(ax)
+
+    ax.yaxis.set_minor_formatter(key)
+
+    if isSameDay:
+        bar = lambda t: f'{t.hour:02d}:{t.minute:02d}:{t.second:02d}'
+    else:
+        bar = dt_to_str
+    ret = (pos_to_str(pos), bar(tm0), bar(tmN))
+    del pos, tm0, tmN
+    key = lambda t, pos: bar(dt.datetime.fromtimestamp(t))
+
+    ax.xaxis.set_major_formatter(key)
+
+    if isSameDay:
+        ax.scatter(T, Y, c='skyblue', label='Close', marker='^')
+    else:
+        ax.scatter(T[ ::2], Y[ ::2], c='skyblue', label='Open', linewidth=0)
+        ax.scatter(T[1::2], Y[1::2], c='skyblue', label='Close', marker='^')
+    del isSameDay
+
+    pos = (T, Y)
+    key = np.stack(pos, axis=-1)
+    pos = (key[ 0,:][None,:], np.ldexp(key[:-1,:] + key[1:,:], -1),
+           key[-1,:][None,:])
+    pos = np.concat(pos)
+    pos = (pos[:-1,:], key, pos[1:,:])
+    key = np.stack(pos, axis=-2)
+    pos = ['r', 'chocolate', 'g']
+    pos = LinearSegmentedColormap.from_list('gcx', pos)
+    key = LineCollection(key, cmap=pos, array=V, label='Volume',
+                         linestyle='dashed', linewidths=W)
+    ax.add_collection(key, autolim=False)
+
+    I = (N:= len(Y[:-2]))
+    while I and Y[I] >= Y[-1]:
+        I-= 1
+    if I:
+        while I and Y[I] != min(Y[I-1:I+1]):
+            I-= 1
+    elif Y[0] >= Y[-1]:
+        I = -1
+
+    while N and Y[N] <= Y[-1]:
+        N-= 1
+    if N:
+        while N and Y[N] != max(Y[N-1:N+1]):
+            N-= 1
+    elif Y[0] <= Y[-1]:
+        N = -1
+    ax.axhspan(Y[I], Y[N], color='purple', alpha=.1, label='Zone')
+
+    key = LogLocator(1.0001, 'all')
+
+    ax.yaxis.set_major_locator(key)
+    ax.yaxis.set_minor_locator(key)
+
+    ax.grid(True)
+    ax.legend()
+
+    fig.canvas.draw_idle()
+
+    return ret
+
+def gcxActivate(app):
+    dirs = PlatformDirs('gcx', 'GCX')
+    conf = ConfigParser()
+    conf.read(os.path.join(dirs.user_config_dir, 'settings.ini'))
+
+    to_pos = lambda s: to_position(s) if s[:1].isalpha() else {sym.upper(): float(conf['portfolio'][sym]) for sym in conf['portfolio']}
+
+    key_api = conf['api.historical.key']['api']
+    key_prv = conf['api.historical.key']['secret']
+    client = StockHistoricalDataClient(key_api, key_prv)
+
+    pos = to_pos(app.pos if app.pos else '')
+    T = now()
+
+    if app.tmN:
+        t = app.tmN
+    elif 'plot' in conf and 'date' in conf['plot']:
+        t = conf['plot']['date']
+    else:
+        t = '/'
+
+    t = to_dt(t)
+    if now().date() > t.date():
+        t = t.replace(hour=23, minute=59, second=59, microsecond=999999)
+
+    if app.tm0:
+        T = app.tm0
+    elif 'plot' in conf and 'lookback' in conf['plot']:
+        T = conf['plot']['lookback']
+    else:
+        T = f'//{T.year - 3}'
+
+    T = [to_dt(T, t), t]
+
+    win = Gtk.ApplicationWindow(application=app, title='GCX')
+    win.set_default_size(1000, 625)
+
+    # Create figure from historical data and positions
+    fig = Figure(figsize=(10, 6), constrained_layout=True)
+    txt = gcxPlot(fig, client, pos, T[0], T[1])
+
+    # Create vbox
+    vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    win.set_child(vbox)
+
+    # Create canvas from figure
+    canvas = FigureCanvas(fig)  # a Gtk.DrawingArea
+    canvas.set_hexpand(True)
+    canvas.set_vexpand(True)
+
+    # Create toolbar from canvas
+    toolbar = NavigationToolbar(canvas)
+
+    # Create hbox
+    hbox = Gtk.Box(spacing=6, halign=Gtk.Align.FILL)
+
+    # Create entry widgets
+    sym_wdg = Gtk.Entry(placeholder_text='Symbol(s)', text=txt[0], hexpand=True)
+    tm0_wdg = Gtk.Entry(placeholder_text='Start Date',text=txt[1])
+    tmN_wdg = Gtk.Entry(placeholder_text='End Date',  text=txt[2])
+    del txt
+
+    # Create their callbacks
+    cb_cb = lambda S: (sym_wdg.set_text(S[0]),
+                       tm0_wdg.set_text(S[1]), tmN_wdg.set_text(S[2]))
+    sym_cb = lambda buf: cb_cb(gcxPlot(fig, client,
+                                       dictcpy(pos, to_pos(buf.get_text())),
+                                       T[0], T[1]))
+    tm0_cb = lambda buf: cb_cb(gcxPlot(fig, client, pos,
+                                       elemcpy(T, 0, to_dt(buf.get_text(),
+                                                           T[1].replace(hour=2, minute=0, second=0,
+                                                                        microsecond=0))),
+                                       T[1]))
+    tmN_cb = lambda buf: cb_cb(gcxPlot(fig, client, pos, T[0],
+                                       elemcpy(T, 1, to_dt(buf.get_text()))))
+
+    # Connect those callbacks
+    sym_wdg.connect('activate', sym_cb)
+    tm0_wdg.connect('activate', tm0_cb)
+    tmN_wdg.connect('activate', tmN_cb)
+
+    # Add widgets to hbox
+    hbox.append(sym_wdg)
+    hbox.append(tm0_wdg)
+    hbox.append(tmN_wdg)
+
+    # Add widgets to vbox
+    vbox.append(toolbar)
+    vbox.append(canvas)
+    vbox.append(hbox)
+
+    win.present()
+
+def gcxRun():
+    pos, tm0, tmN = eatopt()
+    app = gcxApplication(pos, tm0, tmN)
+
+    app.connect('activate', gcxActivate)
+
+    return app.run()
+
+if __name__ == '__main__':
+    wrn.filterwarnings("ignore", category=RuntimeWarning)
+
+    try:
+        ret = gcxRun()
+    except KeyboardInterrupt:
+        ret = os.EX_OK
+    except:
+        ret = os.EX_ERROR
+
+    sys.exit(ret)
